@@ -1,0 +1,15 @@
+# 审计数据与缓存
+data/
+*.jsonl
+.index-cache.json
+__pycache__/
+*.pyc
+
+# 环境
+.env
+*.local
+
+# 编辑器
+.DS_Store
+.idea/
+.vscode/

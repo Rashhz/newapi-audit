@@ -1,0 +1,53 @@
+[Unit]
+Description=new-api request audit collector
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=newapi-audit
+Group=newapi-audit
+WorkingDirectory=/opt/newapi-audit
+
+# 监听地址说明：
+#   --bind auto（默认）会同时监听 127.0.0.1 和本机的 docker 网桥网关，
+#   这样 docker 里的 new-api 容器可以直接推记录过来。
+#   如果自动探测不到你的网关，可以显式指定，例如：
+#     --bind 127.0.0.1,172.17.0.1
+#   网关地址用这条命令查（换成你的网络名）：
+#     docker network inspect <网络名> --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'
+ExecStart=/usr/bin/python3 /opt/newapi-audit/viewer.py --bind auto --port 8899 --keep-days 7 --log-file /var/log/newapi-audit/audit.log
+
+# 崩溃自动重启（常驻的关键）
+Restart=always
+RestartSec=3
+
+# 日志走 journald，用 journalctl 看
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=newapi-audit
+
+# ---- 加固：即使这个进程被攻破，也动不了系统其他部分 ----
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+# AF_NETLINK 是 `ip` 命令需要的（--bind auto 靠它探测 docker 网关）
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+RestrictNamespaces=true
+LockPersonality=true
+MemoryDenyWriteExecute=true
+
+# 只放开这两个目录可写
+ReadWritePaths=/opt/newapi-audit/data /var/log/newapi-audit
+
+# 资源上限，防止异常情况拖垮机器
+LimitNOFILE=4096
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target
