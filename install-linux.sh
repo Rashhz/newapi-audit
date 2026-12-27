@@ -147,8 +147,9 @@ echo "  实时看日志: journalctl -u newapi-audit -f"
 echo "  或       : tail -f $LOG_DIR/audit.log"
 echo
 echo "接下来在 new-api 后台装插件："
-echo "  插件 → Request processing → 上传 plugin.js"
-echo "  请求插件设置 → 新增实例 → 勾 global"
+echo "  1) 左侧「插件」→ 已安装 → 右上角「上传插件」→ 选 plugin.js → 上传"
+echo "  2) 左侧「请求处理」→ 右上角「添加」→ 选「请求审计」"
+echo "     用在哪里选「所有请求」，接收地址和访问令牌填下面这两项"
 } 
 
 if [[ -n "$DOCKER_GW" ]]; then
