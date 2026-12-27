@@ -1634,6 +1634,16 @@ def load_user_detail(session_key, limit=400, record_ids=None,
             "hasReply": bool(r.get("hasReply")),
             "toolOnly": bool(r.get("toolOnly")),
             "reply": (full.get("reply") or "")[:4000],
+            # 这条请求自己携带的指令身份（全文哈希）。
+            # 用于判定「同一指令被重复请求」：组内多条请求的 instrKey 相同
+            # 且等于组头指令的 key，就是同一条指令重复调了多次。
+            "instrKey": _text_key(raw[-1]) if raw else "",
+            # 每次请求的输入 token（新 + 缓存）。agent 的工具循环虽然
+            # 指令文本相同，但每轮都会带上前一轮的工具结果，输入 token
+            # 会一直增长——那不是重复提交。只有「指令相同 且 输入 token
+            # 也相同」才是真正把同一条请求重发了一遍。
+            "promptTokens": r.get("promptTokens") or 0,
+            "cacheTokens": r.get("cacheTokens") or 0,
         }
 
         # 从数组末尾往前找「没见过」的指令：这些就是本轮新增的话。
@@ -1685,6 +1695,38 @@ def load_user_detail(session_key, limit=400, record_ids=None,
         g["toolOnlyCount"] = sum(1 for x in g["requests"] if x["toolOnly"])
         g["usd"] = sum(x["usd"] for x in g["requests"] if isinstance(x["usd"], (int, float)))
         g["durationMs"] = sum(x["durationMs"] or 0 for x in g["requests"])
+
+        # ---- 重复请求检测 ----
+        # 判据：「指令完全相同」且「这次请求的输入 token 也完全相同」。
+        #
+        # 为什么还要看输入 token：agent 的工具循环里，每轮都会把上一轮的
+        # 工具结果带进上下文，指令文本虽然还是那一条，但 prompt/cache
+        # token 每轮都在增长（实测 admin 一条指令 314 次、syt 167 次），
+        # 那是正常的工具调用轮次，不是重复请求。真正被客户端重复提交的
+        # 请求（jindie 的 HR 审核）两次的输入 token 一个不差地相等。
+        #
+        #   * 与组头指令不同的请求（组内混入的其他简历/岗位）不算重复；
+        #   * carried 组没有请求，自然没有重复；
+        #   * 输入 token 全为 0（老记录没记 usage）时不做判断，避免误报。
+        title_key = _text_key(g["instruction"]) if g.get("instruction") else ""
+
+        def _input_sig(item):
+            return (item.get("promptTokens") or 0, item.get("cacheTokens") or 0)
+
+        same = [x for x in g["requests"] if title_key and x.get("instrKey") == title_key]
+        clusters = {}
+        for item in same:
+            sig = _input_sig(item)
+            if sig == (0, 0):
+                continue                      # 没有用量数据，无从判断是否同一输入
+            clusters.setdefault(sig, []).append(item)
+        best = max(clusters.values(), key=len) if clusters else []
+        if len(best) > 1:
+            g["duplicateCount"] = len(best)
+            g["duplicateIds"] = [x["id"] for x in best]
+        else:
+            g["duplicateCount"] = 0
+            g["duplicateIds"] = []
     groups.reverse()
 
     # seq 编号必须在分页「之前」算好：它是这条指令在整个会话里的序号
@@ -1968,6 +2010,9 @@ PAGE = r"""<!doctype html>
   .pill.acc{border-color:var(--accent);color:var(--accent)}
   .pill.err{border-color:var(--danger);color:var(--danger)}
   .pill.warn{border-color:var(--warn);color:var(--warn)}
+  /* 重复请求提示：暖色胶囊，一眼和普通统计 pill 区分开 */
+  .pill.dup{border-color:var(--warn);color:var(--warn);
+            background:rgba(240,180,41,.12);font-weight:600;cursor:help}
   .empty{color:var(--dim);text-align:center;padding:60px 0}
 
   #ov{position:fixed;inset:0;background:rgba(0,0,0,.55);display:none;
@@ -2329,6 +2374,12 @@ async function openUser(name, ids, page){
         <div class="msg ins"><pre>${esc(g.instruction)}</pre></div>
       </div>`;
     }
+    // 重复请求提示：组内有 X 条请求，指令和输入 token 都与这条一模一样，
+    // 说明客户端把同一份请求重复提交了 X 次（不是 agent 的工具循环——
+    // 后者每轮会带新的工具结果，输入 token 会变）。
+    const dupPill = g.duplicateCount > 1
+      ? `<span class="pill dup" title="有 ${g.duplicateCount} 条请求的指令和输入 token 与这条完全相同，是重复提交的请求">有相同重复的 ${g.duplicateCount} 个请求</span>`
+      : '';
     const head = `
       <div class="ghead">
         <span class="gseq">指令 ${seq}</span>
@@ -2336,6 +2387,7 @@ async function openUser(name, ids, page){
         <span class="pill acc">${g.requestCount} 次请求</span>
         ${g.toolOnlyCount ? `<span class="pill">${g.toolOnlyCount} 次纯工具</span>` : ''}
         <span class="pill">${fmtUsd(g.usd)}</span>
+        ${dupPill}
       </div>`;
     const ins = `<div class="msg ins"><pre>${esc(g.instruction)}</pre></div>`;
     // 隐藏无回复时，摘要里的次数也按可见条数算，避免和列表对不上

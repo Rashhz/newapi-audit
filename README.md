@@ -24,6 +24,7 @@ new-api ──report 钩子──▶ viewer.py /ingest ──▶ data/YYYY-MM-DD
 | `test_preview.py` | viewer 摘要提取回归测试 |
 | `test_auth.py` | viewer 登录认证回归测试（未登录拦截、Cookie 会话、退出、限速） |
 | `test_detail_pagination.py` | 详情页指令组分页回归测试 |
+| `test_duplicate_hint.py` | 详情页「重复请求提示」回归测试 |
 
 ## 它长什么样
 
@@ -31,6 +32,7 @@ new-api ──report 钩子──▶ viewer.py /ingest ──▶ data/YYYY-MM-DD
 - **详情**：点开后按时间倒序列出这段会话的指令，每条指令下面挂它引发的所有请求；指令多时自动分页（默认每页 20 条，页头/页尾都能翻页）
 - **记录**：点开单次请求看完整模型回复
 - **开关**：详情页顶部可一键隐藏「没有模型回复」的请求条目（纯工具调用等）
+- **重复请求提示**：同一条指令被重复提交多次时，在指令旁显示「有相同重复的 X 个请求」
 - **搜索**：全文搜索，也支持按用户 / 模型 / 状态过滤
 
 ## 安装（Linux）
@@ -170,6 +172,7 @@ node selftest2.mjs
 python3 test_preview.py
 python3 test_auth.py
 python3 test_detail_pagination.py
+python3 test_duplicate_hint.py
 ```
 
 > 详情分页：`/api/user?...&page=1&per_page=20`，返回里带 `totalGroups / groupPage / groupPages / groupsPerPage`，`page=0` 表示不分页（兼容旧调用）。
