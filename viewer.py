@@ -1550,7 +1550,11 @@ def clean_instructions(raw):
     return out
 
 
-def load_user_detail(session_key, limit=400, record_ids=None):
+DETAIL_DEFAULT_PER_PAGE = 20
+
+
+def load_user_detail(session_key, limit=400, record_ids=None,
+                     group_page=1, groups_per_page=DETAIL_DEFAULT_PER_PAGE):
     """读取某用户某段会话，把「指令」和「它引发的请求」归组。
 
     session_key 形如 "admin|1797269340000"（用户名 + 会话起始毫秒）。
@@ -1563,6 +1567,11 @@ def load_user_detail(session_key, limit=400, record_ids=None):
     归组逻辑：agent 每轮都重发完整历史，所以按时间正序遍历请求时，
     指令数组里「之前没见过的项」就是用户新说的话；一条请求如果没有
     带来新指令，说明它只是 agent 在跑工具循环，归入当前最新那条指令。
+
+    分页：详情页的指令组可能很多（实测单会话 160+ 组），一次性全渲染
+    又卡又难翻。这里按「时间从新到旧」给指令组排序后分页，只返回
+    当前页的组；总组数、当前页、每页条数放在 groupPage 里。
+    group_page=0 表示不分页（返回全部，兼容旧调用）。
     """
     username, _, start_text = session_key.partition("|")
     try:
@@ -1678,16 +1687,36 @@ def load_user_detail(session_key, limit=400, record_ids=None):
         g["durationMs"] = sum(x["durationMs"] or 0 for x in g["requests"])
     groups.reverse()
 
+    # seq 编号必须在分页「之前」算好：它是这条指令在整个会话里的序号
+    # （最新的为最大），跨页要保持稳定，不能每页都从 1 重新数。
+    total_groups = len(groups)
+    for idx, g in enumerate(groups):
+        g["seq"] = total_groups - idx
+
     instructions = [g["instruction"] for g in groups if g["instruction"] != "（无用户指令）"]
     for g in groups:
         g["carriedCount"] = 1 if g.get("carried") else 0
     replies = [g["reply"] for g in groups if g["reply"]]
 
+    # ---- 分页：只把当前页的指令组发给前端 ----
+    # group_page=0 -> 不分页（兼容旧调用）
+    per_page = max(1, int(groups_per_page or DETAIL_DEFAULT_PER_PAGE))
+    if group_page and int(group_page) > 0:
+        pages = max(1, (total_groups + per_page - 1) // per_page)
+        page = min(max(1, int(group_page)), pages)
+        start = (page - 1) * per_page
+        page_groups = groups[start:start + per_page]
+    else:
+        page = 1
+        pages = 1
+        per_page = max(1, total_groups)
+        page_groups = groups
+
     entry = dict(target)
     entry["username"] = username
     entry["totalRequestsOfUser"] = len(bucket)
     summary = summarize_user(entry, 0)
-    summary["groups"] = groups
+    summary["groups"] = page_groups
     summary["instructions"] = instructions
     summary["reply"] = replies[-1] if replies else ""
     summary["replyCount"] = len(replies)
@@ -1695,6 +1724,11 @@ def load_user_detail(session_key, limit=400, record_ids=None):
     summary["loadedRequests"] = len(picked)
     summary["totalRequests"] = total
     summary["truncated"] = total > len(picked)
+    # 详情页分页信息（指令组为粒度）
+    summary["groupPage"] = page
+    summary["groupPages"] = pages
+    summary["groupsPerPage"] = per_page
+    summary["totalGroups"] = total_groups
     return summary
 
 
@@ -1976,9 +2010,19 @@ PAGE = r"""<!doctype html>
   .gtime{font-family:var(--mono);font-variant-numeric:tabular-nums}
   .msg.ins{border-left:3px solid var(--accent)}
   .msg.ins pre{max-height:260px}
-  .dlgbar{display:flex;justify-content:flex-end;margin:-6px 0 14px;gap:8px}
+  .dlgbar{display:flex;justify-content:flex-end;margin:-6px 0 14px;gap:8px;flex-wrap:wrap;align-items:center}
   .dlgbar button{padding:4px 12px;border-radius:99px;font-size:12.5px}
   .dlgbar button.on{border-color:var(--accent);color:var(--accent);background:rgba(107,166,255,.12)}
+  /* 指令组分页条：顶部（dlgbar 里）和底部（d-body 末尾）各一份 */
+  .pg{display:flex;align-items:center;gap:5px;flex-wrap:wrap}
+  .pg.top{margin-right:auto}
+  .pg.bottom{margin:22px 0 4px;justify-content:center;padding-top:14px;border-top:1px solid var(--line)}
+  .pg button{padding:4px 10px;border-radius:8px;font-size:12.5px;min-width:32px;text-align:center}
+  .pg .pg-num{font-variant-numeric:tabular-nums}
+  .pg .pg-num.cur{border-color:var(--accent);color:var(--accent);background:rgba(107,166,255,.14);font-weight:650}
+  .pg .pg-nav{padding:4px 11px}
+  .pg .pg-ell{color:var(--dim);padding:0 2px;user-select:none}
+  .pg .pg-info{color:var(--dim);font-size:12px;margin-left:8px;white-space:nowrap}
   .reqbox{margin:6px 0 0 0;border:1px solid var(--line);border-radius:8px;
           background:var(--bg)}
   .reqbox>summary{cursor:pointer;padding:6px 11px;font-size:12px;color:var(--dim);
@@ -2174,6 +2218,7 @@ async function load(){
 
 let lastUser = null;
 let lastIds = null;
+let lastPage = 1;
 // 详情页「隐藏无回复的请求」开关（默认关）。
 // 每条指令下会列出它引发的所有请求，其中不少是只调工具、模型没输出
 // 文字的轮次；把它们折叠掉，剩下的就是「问-答」的对应关系。
@@ -2182,11 +2227,13 @@ let hideNoReply = false;
 // 否则点一下开关所有「时间线」都会回到默认的折叠状态。
 let openBoxes = new Set();
 
-async function openUser(name, ids){
+async function openUser(name, ids, page){
   lastUser = name;
   lastIds = ids || null;
+  lastPage = (page && page > 0) ? page : 1;
   const q = '/api/user?key=' + encodeURIComponent(name)
-          + (lastIds && lastIds.length ? '&ids=' + encodeURIComponent(lastIds.join(',')) : '');
+          + (lastIds && lastIds.length ? '&ids=' + encodeURIComponent(lastIds.join(',')) : '')
+          + '&page=' + lastPage;
   const res = await api(q);
   if(!res.ok){ alert('用户不存在'); return; }
   const u = await res.json();
@@ -2213,7 +2260,35 @@ async function openUser(name, ids){
   ].map(([k,v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
 
   const groups = u.groups || [];
-  const totalReqs = groups.reduce((n, g) => n + g.requestCount, 0);
+  const totalGroups = u.totalGroups != null ? u.totalGroups : groups.length;
+  const totalReqs = u.loadedRequests != null ? u.loadedRequests
+    : groups.reduce((n, g) => n + g.requestCount, 0);
+  const curPage = u.groupPage || 1;
+  const totalPages = u.groupPages || 1;
+  const perPage = u.groupsPerPage || groups.length || 1;
+
+  // 指令组分页条：首尾页码 + 当前页附近的页码 + 上一页/下一页
+  const pagerHtml = (cls) => {
+    if(totalPages <= 1) return '';
+    const want = new Set([1, totalPages]);
+    for(let n = curPage - 2; n <= curPage + 2; n++){
+      if(n >= 1 && n <= totalPages) want.add(n);
+    }
+    const sorted = Array.from(want).sort((a, b) => a - b);
+    const pieces = [];
+    let lastN = 0;
+    sorted.forEach(n => {
+      if(lastN && n - lastN > 1) pieces.push('<span class="pg-ell">…</span>');
+      pieces.push(`<button type="button" class="pg-num${n === curPage ? ' cur' : ''}" data-pg="${n}">${n}</button>`);
+      lastN = n;
+    });
+    return `<div class="pg ${cls || ''}">
+      <button type="button" class="pg-nav" data-pg="${curPage - 1}" ${curPage <= 1 ? 'disabled' : ''}>‹ 上一页</button>
+      ${pieces.join('')}
+      <button type="button" class="pg-nav" data-pg="${curPage + 1}" ${curPage >= totalPages ? 'disabled' : ''}>下一页 ›</button>
+      <span class="pg-info">第 ${curPage} / ${totalPages} 页 · 共 ${totalGroups} 条指令</span>
+    </div>`;
+  };
 
   const reqRows = (g) => {
     // 「隐藏无回复」：只留下模型有文字回复的请求（有回复/纯工具都在
@@ -2240,7 +2315,8 @@ async function openUser(name, ids){
 
   // 每条指令 + 它引发的请求，打包在一起
   const blocks = groups.map((g, i) => {
-    const seq = groups.length - i;          // 时间从新往旧，编号从大到小
+    // seq 由后端按全会话统一编号（最新的最大），分页后仍保持连续
+    const seq = (g.seq != null) ? g.seq : (totalGroups - i);
     // 会话开头被一并带过来的历史指令：它们的请求不在保留窗口内，
     // 只显示一行，不展开请求列表。
     if(g.carried){
@@ -2282,20 +2358,37 @@ async function openUser(name, ids){
     return `<div class="group">${head}${ins}${reqList}</div>`;
   }).join('');
 
-  // 详情页顶部操作区：隐藏无回复的请求条目
-  $('#d-bar').innerHTML = `<button id="hideNoReply" class="${hideNoReply ? 'on' : ''}">
+  // 详情页顶部操作区：分页 + 隐藏无回复的请求条目
+  $('#d-bar').innerHTML = `${pagerHtml('top')}<button id="hideNoReply" class="${hideNoReply ? 'on' : ''}">
       ${hideNoReply ? '✓ ' : ''}隐藏无回复的请求
     </button>`;
   document.querySelector('#hideNoReply').addEventListener('click', () => {
     hideNoReply = !hideNoReply;
-    openUser(name, ids);
+    openUser(name, ids, lastPage);
   });
 
+  const rangeText = totalGroups
+    ? `本页第 ${(curPage - 1) * perPage + 1}–${Math.min(curPage * perPage, totalGroups)} 条`
+    : '';
   $('#d-body').innerHTML = `
     <dl class="kv">${kv}</dl>
-    <div class="sec">用户指令与对应请求（${groups.length} 条指令 / ${totalReqs} 次请求）</div>
+    <div class="sec">用户指令与对应请求（共 ${totalGroups} 条指令 / ${totalReqs} 次请求）${rangeText ? '　·　' + rangeText : ''}</div>
     ${blocks || '<div class="msg muted"><pre>(无)</pre></div>'}
+    ${pagerHtml('bottom')}
   `;
+
+  // 分页按钮：切页，保持当前会话与「隐藏无回复」状态
+  document.querySelectorAll('#d-bar .pg button[data-pg], #d-body .pg button[data-pg]').forEach(btn => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const target = Number(btn.dataset.pg);
+      if(!target || target === curPage || target < 1 || target > totalPages) return;
+      openUser(name, ids, target);
+    });
+  });
+  // 切页后回到弹窗顶部
+  const ov = $('#ov');
+  if(ov) ov.scrollTop = 0;
 
   document.querySelectorAll('.reqbox').forEach(el => {
     el.addEventListener('toggle', () => {
@@ -2349,7 +2442,9 @@ async function openRecord(rid, backToUser){
   const backBtn = document.querySelector('.back');
   if(backBtn){
     backBtn.addEventListener('click', () => {
-      if(backTarget) openUser(backTarget);
+      // 回到刚才那段会话的同一页（lastIds / lastPage 在 openUser 里记录）
+      if(lastUser) openUser(lastUser, lastIds, lastPage);
+      else if(backTarget) openUser(backTarget);
     });
   }
 }
@@ -2659,7 +2754,22 @@ class Handler(BaseHTTPRequestHandler):
             # 列表页传 ids 时以它为准，避免搜索过滤后边界不一致导致 404
             raw_ids = (qs.get("ids") or [""])[0]
             ids = [x for x in raw_ids.split(",") if x] if raw_ids else None
-            detail = load_user_detail(key, limit=limit, record_ids=ids)
+
+            # 指令组分页：page 从 1 开始；不传 page 时默认第 1 页，
+            # 每页 20 组（一把全渲染上百组会卡）。传 page=0 表示不分页。
+            try:
+                group_page = int((qs.get("page") or ["1"])[0])
+            except ValueError:
+                group_page = 1
+            try:
+                groups_per_page = int((qs.get("per_page") or [DETAIL_DEFAULT_PER_PAGE])[0])
+            except ValueError:
+                groups_per_page = DETAIL_DEFAULT_PER_PAGE
+            groups_per_page = max(1, min(200, groups_per_page))
+
+            detail = load_user_detail(key, limit=limit, record_ids=ids,
+                                      group_page=group_page,
+                                      groups_per_page=groups_per_page)
             if detail is None:
                 return self._json(404, {"error": "not found"})
             return self._json(200, detail)
