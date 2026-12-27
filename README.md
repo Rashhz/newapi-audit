@@ -22,6 +22,7 @@ new-api ──report 钩子──▶ viewer.py /ingest ──▶ data/YYYY-MM-DD
 | `newapi-audit.service` | systemd 单元，含安全加固与资源上限 |
 | `selftest.mjs` / `selftest2.mjs` | 插件离线自测 |
 | `test_preview.py` | viewer 摘要提取回归测试 |
+| `test_auth.py` | viewer 登录认证回归测试（未登录拦截、Cookie 会话、退出、限速） |
 
 ## 它长什么样
 
@@ -47,7 +48,35 @@ sudo bash install-linux.sh
 4. 装 systemd 服务，`Restart=always`
 5. 启动 + 健康检查
 
-装完默认监听 `127.0.0.1:8899` 和本机 docker 网桥网关（`--bind auto`），保留 7 天。
+装完监听 `0.0.0.0:8899`（所有网卡），保留 7 天。安装时会让你设置查看器的登录用户名和密码，并生成一个推送令牌，都写进 `/etc/newapi-audit.env`（权限 600，systemd 通过 `EnvironmentFile` 读取）。
+
+## 登录查看器
+
+查看器**强制登录**：未登录访问首页会被 302 跳到 `/login`，所有 `/api/*` 返回 401；`/health` 未登录只返回 `{"ok": true}`，不泄露任何数据。
+
+凭据放在 `/etc/newapi-audit.env`：
+
+```bash
+AUDIT_USER=admin
+AUDIT_PASSWORD_HASH=pbkdf2_sha256$200000$<salt>$<hash>
+AUDIT_TOKEN=<推送令牌>
+```
+
+生成/修改登录密码：
+
+```bash
+python3 /opt/newapi-audit/viewer.py --hash-password '你的新密码'
+# 把输出的哈希替换进 /etc/newapi-audit.env 的 AUDIT_PASSWORD_HASH
+sudo systemctl restart newapi-audit
+```
+
+- 密码用 **PBKDF2-HMAC-SHA256**（20 万次迭代）存哈希，不存明文；也可以用 `AUDIT_PASSWORD=明文`，启动时会转成哈希（不推荐写明文到文件）。
+- 登录成功后签发**随机会话 Cookie**：`HttpOnly; SameSite=Lax; Max-Age=12h`，会话保存在内存里（重启服务即全部失效）。
+- 同一 IP 连续失败 8 次会被暂时锁定（10 分钟）。
+- `AUDIT_TOKEN` 只用于 `/ingest` 推送校验，**不能**用来登录查看器；登录 Cookie 也不能用于 `/ingest`。
+
+> 也可以用 `--hash-password` 提前生成哈希，再手工写 env 文件；`install-linux.sh` 会自动引导设置。
+> 服务启动时如果没有任何登录密码，会**拒绝启动**——避免为了图省事把审计数据裸奔。
 
 ## 在 new-api 里装插件
 
@@ -57,7 +86,7 @@ sudo bash install-linux.sh
    - 勾 **global**
    - **接收地址**：同机填 `http://127.0.0.1:8899/ingest`；
      容器里访问宿主机填 `http://<网桥网关>:8899/ingest`
-   - 访问令牌：同机回环可留空；跨网络建议设置
+   - 访问令牌：填 `/etc/newapi-audit.env` 里的 `AUDIT_TOKEN`（安装脚本会打印出来）
    - 采样比例、单条消息最大字符数：默认即可（1 / 8000）
 
 ## 插件记录什么
@@ -85,22 +114,21 @@ docker network inspect <你的网络名> --format '{{range .IPAM.Config}}{{.Gate
 ```
 
 把查到的网关填进插件的接收地址，例如 `http://172.17.0.1:8899/ingest`。
-`viewer.py --bind auto` 会自动探测本机的 docker 网桥并监听，无需手动指定。
+服务监听 `0.0.0.0`，已经覆盖 docker 网桥地址，无需再指定 `--bind`。若只想监听本机/网桥，把 `--bind 0.0.0.0` 改回 `--bind auto` 即可。
 
 **二、让 new-api 走宿主网络**：不推荐，会改动端口映射和服务发现。
 
-### 跨容器传输建议加令牌
+### 推送令牌
+
+`install-linux.sh` 已经生成好 `AUDIT_TOKEN` 写进 `/etc/newapi-audit.env`，并在安装结束时打印。手工换一个：
 
 ```bash
-echo "AUDIT_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" | sudo tee /etc/newapi-audit.env
-sudo chmod 600 /etc/newapi-audit.env
-sudo mkdir -p /etc/systemd/system/newapi-audit.service.d
-printf '[Service]\nEnvironmentFile=/etc/newapi-audit.env\n' | \
-  sudo tee /etc/systemd/system/newapi-audit.service.d/token.conf
-sudo systemctl daemon-reload && sudo systemctl restart newapi-audit
+NEW_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=')
+sudo sed -i "s|^AUDIT_TOKEN=.*|AUDIT_TOKEN=$NEW_TOKEN|" /etc/newapi-audit.env
+sudo systemctl restart newapi-audit
 ```
 
-插件配置里的「访问令牌」填同一个值。
+插件配置里的「访问令牌」填同一个值。服务单元已经带 `EnvironmentFile=-/etc/newapi-audit.env`，不用再建 drop-in。
 
 ## 日常查看
 
@@ -108,7 +136,9 @@ sudo systemctl daemon-reload && sudo systemctl restart newapi-audit
 tail -f /var/log/newapi-audit/audit.log       # 实时流水
 ```
 
-网页：本机浏览器打开 <http://127.0.0.1:8899/>；远程用 SSH 隧道：
+网页：浏览器打开 `http://<服务器IP>:8899/`，用 `/etc/newapi-audit.env` 里 `AUDIT_USER` 的用户名和安装时设的密码登录。
+
+因为服务监听 `0.0.0.0`，内网可以直接访问；仍建议在防火墙层面限制来源，或走 SSH 隧道：
 
 ```bash
 ssh -L 8899:127.0.0.1:8899 you@server
@@ -137,6 +167,7 @@ ssh -L 8899:127.0.0.1:8899 you@server
 node selftest.mjs
 node selftest2.mjs
 python3 test_preview.py
+python3 test_auth.py
 ```
 
 ## 健康检查与手动灌数据

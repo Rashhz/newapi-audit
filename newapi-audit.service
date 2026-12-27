@@ -9,14 +9,15 @@ User=newapi-audit
 Group=newapi-audit
 WorkingDirectory=/opt/newapi-audit
 
-# 监听地址说明：
-#   --bind auto（默认）会同时监听 127.0.0.1 和本机的 docker 网桥网关，
-#   这样 docker 里的 new-api 容器可以直接推记录过来。
-#   如果自动探测不到你的网关，可以显式指定，例如：
-#     --bind 127.0.0.1,172.17.0.1
-#   网关地址用这条命令查（换成你的网络名）：
-#     docker network inspect <网络名> --format '{{range .IPAM.Config}}{{.Gateway}} {{end}}'
-ExecStart=/usr/bin/python3 /opt/newapi-audit/viewer.py --bind auto --port 8899 --keep-days 7 --log-file /var/log/newapi-audit/audit.log
+# 监听地址：0.0.0.0 表示所有网卡（本机回环、docker 网桥、内网物理网卡都能访问）。
+# 查看器已强制登录（见 /etc/newapi-audit.env 里的 AUDIT_USER / AUDIT_PASSWORD_HASH），
+# 未登录拿不到任何审计数据；/ingest 另由 AUDIT_TOKEN 保护。
+# 想只允许本机访问，把 --bind 改回 auto 或 127.0.0.1 即可。
+ExecStart=/usr/bin/python3 /opt/newapi-audit/viewer.py --bind 0.0.0.0 --port 8899 --keep-days 7 --log-file /var/log/newapi-audit/audit.log
+
+# 登录凭据与推送令牌（AUDIT_USER / AUDIT_PASSWORD_HASH / AUDIT_TOKEN）。
+# 前缀 "-" 表示文件不存在也不报错；但没有密码 viewer 会拒绝启动。
+EnvironmentFile=-/etc/newapi-audit.env
 
 # 崩溃自动重启（常驻的关键）
 Restart=always

@@ -24,23 +24,157 @@ new-api 请求审计 —— 极简本地查看器。
 import argparse
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import subprocess
 import sys
 import threading
 import time
+from http.cookies import SimpleCookie
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, quote
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 DATA_DIR = os.path.join(HERE, "data")
 
 KEEP_DAYS = 3
+# 推送令牌：只用于 /ingest（插件推记录过来时校验），不是查看器的登录密码。
 TOKEN = os.environ.get("AUDIT_TOKEN", "").strip()
+
+# ---- 查看器登录 ----
+# 查看器所有页面和 /api/* 都要求先登录。凭据来自环境变量（systemd 从
+# /etc/newapi-audit.env 注入）：
+#   AUDIT_USER=admin
+#   AUDIT_PASSWORD_HASH=pbkdf2_sha256$...   （推荐，python3 viewer.py --hash-password 生成）
+#   AUDIT_PASSWORD=明文密码                 （也可以，启动时在内存里转成哈希）
+#   AUDIT_SESSION_HOURS=12                  （登录有效期，默认 12 小时）
+AUTH_USER = "admin"
+AUTH_PASSWORD_HASH = ""
+AUTH_SESSION_HOURS = 12.0
+SESSION_COOKIE = "audit_session"
+PBKDF2_ITERATIONS = 200000
+
+_auth_lock = threading.Lock()
+# token -> {"user": str, "expires": float(epoch seconds)}
+_sessions = {}
+# 登录失败限速：ip -> [失败时间戳...]
+_login_failures = {}
+LOGIN_MAX_FAILURES = 8
+LOGIN_WINDOW_SECONDS = 600
+LOGIN_LOCK_SECONDS = 600
+
+
+def hash_password(password, salt=None, iterations=PBKDF2_ITERATIONS):
+    """把明文密码转成可存进 env 文件的哈希串。"""
+    if salt is None:
+        salt = secrets.token_bytes(16)
+    derived = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, iterations)
+    return "pbkdf2_sha256$%d$%s$%s" % (iterations, salt.hex(), derived.hex())
+
+
+def verify_password(password, stored):
+    """校验明文密码是否匹配 pbkdf2_sha256$iter$salt$hash。"""
+    try:
+        algo, iter_text, salt_hex, hash_hex = str(stored).split("$", 3)
+        if algo != "pbkdf2_sha256":
+            return False
+        iterations = int(iter_text)
+        salt = bytes.fromhex(salt_hex)
+        expected = bytes.fromhex(hash_hex)
+    except (ValueError, TypeError):
+        return False
+    derived = hashlib.pbkdf2_hmac("sha256", str(password).encode("utf-8"), salt, iterations)
+    return hmac.compare_digest(derived, expected)
+
+
+def load_auth_config():
+    """从环境变量读取登录配置（启动时调用；测试也可以直接调用）。"""
+    global AUTH_USER, AUTH_PASSWORD_HASH, AUTH_SESSION_HOURS
+    AUTH_USER = (os.environ.get("AUDIT_USER") or "admin").strip() or "admin"
+    stored = (os.environ.get("AUDIT_PASSWORD_HASH") or "").strip()
+    plain = os.environ.get("AUDIT_PASSWORD") or ""
+    if not stored and plain:
+        stored = hash_password(plain)
+    AUTH_PASSWORD_HASH = stored
+    try:
+        hours = float(os.environ.get("AUDIT_SESSION_HOURS") or "12")
+        if hours <= 0:
+            hours = 12.0
+    except ValueError:
+        hours = 12.0
+    AUTH_SESSION_HOURS = hours
+
+
+def auth_enabled():
+    return bool(AUTH_PASSWORD_HASH)
+
+
+def create_session(user):
+    """登录成功后签发一个随机会话令牌，存在内存里（重启即失效）。"""
+    token = secrets.token_urlsafe(32)
+    now = time.time()
+    with _auth_lock:
+        # 顺手清掉过期会话，避免长期运行内存里堆积
+        expired = [k for k, v in _sessions.items() if v["expires"] <= now]
+        for k in expired:
+            _sessions.pop(k, None)
+        _sessions[token] = {"user": user, "expires": now + AUTH_SESSION_HOURS * 3600}
+    return token
+
+
+def lookup_session(token):
+    """校验会话令牌，返回用户名；无效或过期返回 None。"""
+    if not token:
+        return None
+    now = time.time()
+    with _auth_lock:
+        info = _sessions.get(token)
+        if not info:
+            return None
+        if info["expires"] <= now:
+            _sessions.pop(token, None)
+            return None
+        # 滑动续期：活跃访问时自动延长
+        info["expires"] = now + AUTH_SESSION_HOURS * 3600
+        return info["user"]
+
+
+def destroy_session(token):
+    if token:
+        with _auth_lock:
+            _sessions.pop(token, None)
+
+
+def login_rate_limited(ip):
+    """同一 IP 连续失败太多次就暂时锁住，防止暴力猜密码。"""
+    now = time.time()
+    with _auth_lock:
+        stamps = [t for t in _login_failures.get(ip, [])
+                  if now - t < max(LOGIN_WINDOW_SECONDS, LOGIN_LOCK_SECONDS)]
+        _login_failures[ip] = stamps
+        if len(stamps) >= LOGIN_MAX_FAILURES:
+            if now - stamps[-1] < LOGIN_LOCK_SECONDS:
+                return True
+            _login_failures[ip] = []
+    return False
+
+
+def note_login_failure(ip):
+    with _auth_lock:
+        _login_failures.setdefault(ip, []).append(time.time())
+
+
+def clear_login_failures(ip):
+    with _auth_lock:
+        _login_failures.pop(ip, None)
+
+
+load_auth_config()
 
 # 单条记录上限（插件侧已按 1 MiB 的 fetch 限制截断，这里再兜一层）
 # 单条记录入库上限（超了只存元数据）
@@ -1769,6 +1903,9 @@ PAGE = r"""<!doctype html>
   button:hover{border-color:var(--accent)}
   button:disabled{opacity:.4;cursor:default;border-color:var(--line)}
   main{padding:14px 20px 90px}
+  .me{color:var(--dim);font-size:12.5px;padding:0 2px 0 6px;white-space:nowrap}
+  .me::before{content:"👤 ";font-size:12px}
+  .me:empty{display:none}
 
   .toolbar{display:flex;justify-content:space-between;align-items:center;
            flex-wrap:wrap;gap:10px;margin:6px 0 12px}
@@ -1880,6 +2017,8 @@ PAGE = r"""<!doctype html>
       <option value="100">每页 100</option>
     </select>
     <button id="refresh">刷新</button>
+    <span class="me" id="me" title="当前登录用户"></span>
+    <button id="logout" title="退出登录">退出</button>
   </div>
 </header>
 <main>
@@ -1908,10 +2047,34 @@ const $ = s => document.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"]/g, c =>
   ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
 
+// 登录态靠 HttpOnly Cookie（浏览器自动带上，不在 URL/JS 里出现）。
+// 若 URL 带了 ?token=（给脚本/curl 用），仍然作为推送令牌一并带上。
 const TOKEN = new URLSearchParams(location.search).get('token') || '';
 function api(path){
   const sep = path.includes('?') ? '&' : '?';
-  return fetch(TOKEN ? path + sep + 'token=' + encodeURIComponent(TOKEN) : path);
+  const url = TOKEN ? path + sep + 'token=' + encodeURIComponent(TOKEN) : path;
+  return fetch(url, {credentials: 'same-origin'}).then(res => {
+    // 会话过期或未登录：跳回登录页，登录后回到当前地址
+    if(res.status === 401){
+      const here = location.pathname + location.search;
+      location.href = '/login?next=' + encodeURIComponent(here);
+      return new Promise(() => {});      // 保持 pending，让调用方不再继续渲染
+    }
+    return res;
+  });
+}
+
+async function loadMe(){
+  try{
+    const res = await fetch('/api/me', {credentials: 'same-origin'});
+    if(!res.ok) return;
+    const me = await res.json();
+    const el = $('#me');
+    if(el && me.user){
+      el.textContent = me.user;
+      el.title = '当前登录用户';
+    }
+  }catch(e){ /* 忽略 */ }
 }
 
 let state = { page: 1, perPage: 20, pages: 1 };
@@ -2195,6 +2358,10 @@ $('#close').onclick = () => $('#ov').classList.remove('on');
 $('#ov').onclick = e => { if(e.target.id === 'ov') $('#ov').classList.remove('on'); };
 document.addEventListener('keydown', e => { if(e.key === 'Escape') $('#ov').classList.remove('on'); });
 $('#refresh').onclick = () => { state.page = 1; load(); };
+$('#logout').onclick = async () => {
+  try{ await fetch('/api/logout', {method: 'POST', credentials: 'same-origin'}); }catch(e){}
+  location.href = '/login';
+};
 $('#prev').onclick = () => { if(state.page > 1){ state.page--; load(); } };
 $('#next').onclick = () => { if(state.page < state.pages){ state.page++; load(); } };
 $('#perPage').onchange = e => { state.perPage = Number(e.target.value); state.page = 1; load(); };
@@ -2208,7 +2375,96 @@ let timer;
   });
   el.addEventListener('change', () => { state.page = 1; load(); });
 });
+loadMe();
 load();
+</script>
+</body>
+</html>
+"""
+
+
+LOGIN_PAGE = r"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>登录 · new-api 请求审计</title>
+<style>
+  :root{
+    --bg:#0f1115; --panel:#171a21; --line:#262b36; --ink:#e6e9ef; --dim:#8b93a3;
+    --accent:#6ba6ff; --danger:#ff6b6b;
+  }
+  @media (prefers-color-scheme: light){
+    :root{--bg:#f6f7f9;--panel:#fff;--line:#e3e6ec;--ink:#1a1d23;--dim:#69707d;--accent:#2563eb;}
+  }
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;background:var(--bg);color:var(--ink);
+       font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC",sans-serif;
+       display:flex;align-items:center;justify-content:center;padding:24px}
+  .card{width:100%;max-width:380px;background:var(--panel);border:1px solid var(--line);
+        border-radius:14px;padding:28px 26px 24px;box-shadow:0 12px 40px rgba(0,0,0,.18)}
+  .brand{display:flex;align-items:center;gap:10px;margin-bottom:4px}
+  .dot{width:10px;height:10px;border-radius:50%;background:var(--accent);
+       box-shadow:0 0 0 4px rgba(107,166,255,.18)}
+  h1{margin:0;font-size:17px;font-weight:650;letter-spacing:-.01em}
+  .sub{color:var(--dim);font-size:12.5px;margin:2px 0 22px}
+  label{display:block;font-size:12.5px;color:var(--dim);margin:14px 0 6px}
+  input{width:100%;font:inherit;color:var(--ink);background:var(--bg);
+        border:1px solid var(--line);border-radius:9px;padding:10px 12px}
+  input:focus{outline:2px solid var(--accent);outline-offset:-1px;border-color:transparent}
+  button{width:100%;margin-top:20px;font:inherit;font-weight:600;color:#0b1220;
+         background:var(--accent);border:none;border-radius:9px;padding:10px 12px;cursor:pointer}
+  button:hover{filter:brightness(1.07)}
+  button:disabled{opacity:.6;cursor:default;filter:none}
+  .err{margin-top:14px;color:var(--danger);font-size:13px;min-height:20px;text-align:center}
+  .foot{margin-top:18px;color:var(--dim);font-size:12px;text-align:center}
+</style>
+</head>
+<body>
+<form class="card" id="form" autocomplete="on">
+  <div class="brand"><span class="dot"></span><h1>new-api 请求审计</h1></div>
+  <div class="sub">请登录后查看审计记录</div>
+  <label for="username">用户名</label>
+  <input id="username" name="username" type="text" autocomplete="username" autofocus required>
+  <label for="password">密码</label>
+  <input id="password" name="password" type="password" autocomplete="current-password" required>
+  <button id="submit" type="submit">登 录</button>
+  <div class="err" id="err"></div>
+  <div class="foot">审计数据含敏感内容，仅限授权人员访问</div>
+</form>
+<script>
+const $ = s => document.querySelector(s);
+const form = $('#form'), err = $('#err'), btn = $('#submit');
+// 保留登录前的目标地址（仅站内相对路径），登录成功后跳回去
+const next = (() => {
+  const n = new URLSearchParams(location.search).get('next') || '';
+  return /^\/(?!\/)/.test(n) && !n.startsWith('/login') ? n : '/';
+})();
+form.addEventListener('submit', async (e) => {
+  e.preventDefault();
+  err.textContent = '';
+  btn.disabled = true;
+  try {
+    const res = await fetch('/api/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: $('#username').value.trim(), password: $('#password').value}),
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      err.textContent = data.error === 'too_many_attempts'
+        ? '失败次数过多，请稍后再试'
+        : (data.error === 'invalid_credentials' ? '用户名或密码不正确' : '登录失败，请重试');
+      btn.disabled = false;
+      $('#password').select();
+      return;
+    }
+    location.href = next;
+  } catch (ex) {
+    err.textContent = '无法连接服务器，请稍后再试';
+    btn.disabled = false;
+  }
+});
 </script>
 </body>
 </html>
@@ -2237,29 +2493,117 @@ class Handler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError):
             pass
 
-    def _json(self, code, obj):
-        self._send(code, json.dumps(obj, ensure_ascii=False))
+    def _json(self, code, obj, extra=None):
+        self._send(code, json.dumps(obj, ensure_ascii=False), extra=extra)
 
-    def _authorized(self):
+    # ---- 推送鉴权：只用于 /ingest，看的是 AUDIT_TOKEN ----
+    def _ingest_authorized(self):
         if not TOKEN:
             return True
         given = self.headers.get("X-Audit-Token", "")
         if not given:
             given = (parse_qs(urlparse(self.path).query).get("token") or [""])[0]
-        return given == TOKEN
+        # compare_digest 对含非 ASCII 的 str 会抛 TypeError，统一按 UTF-8 字节比较
+        return hmac.compare_digest(given.encode("utf-8"), TOKEN.encode("utf-8"))
+
+    # ---- 查看器鉴权：看的是登录会话 Cookie ----
+    def _session_token(self):
+        raw = self.headers.get("Cookie", "")
+        if not raw:
+            return ""
+        try:
+            jar = SimpleCookie()
+            jar.load(raw)
+            morsel = jar.get(SESSION_COOKIE)
+            return morsel.value if morsel else ""
+        except Exception:
+            return ""
+
+    def _viewer_user(self):
+        """返回已登录用户名；未登录返回 None。"""
+        return lookup_session(self._session_token())
+
+    def _client_ip(self):
+        # 服务在 0.0.0.0 上监听，可能前面有反代。这里只用直连地址做限速键，
+        # 不信任 X-Forwarded-For（会被伪造绕过限速）。
+        return self.client_address[0] if self.client_address else "?"
+
+    def _wants_html(self):
+        """浏览器导航（Accept 含 text/html）才返回页面；API 请求仍回 JSON。"""
+        accept = self.headers.get("Accept", "")
+        return "text/html" in accept
+
+    def _redirect(self, location, extra=None):
+        headers = {"Location": location}
+        if extra:
+            headers.update(extra)
+        payload = b""
+        self.send_response(302)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", "0")
+        self.send_header("Cache-Control", "no-store")
+        for key, value in headers.items():
+            self.send_header(key, value)
+        self.end_headers()
+
+    def _set_session_cookie(self, token, max_age):
+        cookie = "%s=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (
+            SESSION_COOKIE, token, int(max_age))
+        return {"Set-Cookie": cookie}
+
+    def _clear_session_cookie(self):
+        return {"Set-Cookie": "%s=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0" % SESSION_COOKIE}
+
+    def _read_json_body(self, limit=65536):
+        try:
+            length = int(self.headers.get("Content-Length") or 0)
+        except ValueError:
+            return None
+        if length <= 0 or length > limit:
+            return None
+        raw = self.rfile.read(length)
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return None
+        return data if isinstance(data, dict) else None
 
     def do_GET(self):
         path = urlparse(self.path).path
+
+        # /health：给 docker/监控做连通性探测。未登录时只回最小存活信息，
+        # 不泄露记录数、路径等细节；登录后返回完整快照。
+        if path == "/health":
+            if self._viewer_user() is not None:
+                return self._json(200, health_snapshot())
+            return self._json(200, {"ok": True})
+
+        if path == "/login":
+            if self._viewer_user() is not None:
+                return self._redirect("/")
+            return self._send(200, LOGIN_PAGE, "text/html; charset=utf-8")
+
+        if path == "/logout":
+            destroy_session(self._session_token())
+            return self._redirect("/login", self._clear_session_cookie())
+
         if path in ("/", "/index.html"):
+            if self._viewer_user() is None:
+                if self._wants_html():
+                    next_q = self.path if self.path not in ("/", "/index.html") else ""
+                    target = "/login" + ("?next=" + quote(next_q) if next_q else "")
+                    return self._redirect(target)
+                return self._json(401, {"error": "login_required"})
             return self._send(200, PAGE, "text/html; charset=utf-8")
 
-        # /health 不需要令牌：它只回答「我在不在、收了多少条」，
-        # 便于在没有令牌的情况下排查连通性（比如从 docker 容器里 curl）。
-        if path == "/health":
-            return self._json(200, health_snapshot())
-
-        if not self._authorized():
-            return self._json(401, {"error": "unauthorized"})
+        if path.startswith("/api/"):
+            if self._viewer_user() is None:
+                return self._json(401, {"error": "login_required"})
+            if path == "/api/me":
+                return self._json(200, {"user": self._viewer_user(), "auth": True})
+            # 其余情况由下面各路由处理
+        else:
+            return self._json(404, {"error": "not found"})
 
         if path == "/api/records":
             qs = parse_qs(urlparse(self.path).query)
@@ -2338,9 +2682,41 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlparse(self.path).path
+
+        # ---- 登录 ----
+        if path == "/api/login":
+            ip = self._client_ip()
+            if login_rate_limited(ip):
+                return self._json(429, {"error": "too_many_attempts"})
+            data = self._read_json_body()
+            if data is None:
+                note_login_failure(ip)
+                return self._json(400, {"error": "bad request"})
+            username = str(data.get("username") or "").strip()
+            password = str(data.get("password") or "")
+            # 用户名不存在也照常做一次哈希，避免用响应时间区分用户是否存在
+            # 按字节做等时比较：直接传 str 遇到中文会抛 TypeError
+            user_ok = hmac.compare_digest(username.encode("utf-8"), AUTH_USER.encode("utf-8"))
+            pass_ok = verify_password(password, AUTH_PASSWORD_HASH) if AUTH_PASSWORD_HASH else False
+            if not (user_ok and pass_ok):
+                note_login_failure(ip)
+                log("!查看器登录失败：user=%r from %s" % (username, ip))
+                return self._json(401, {"error": "invalid_credentials"})
+            clear_login_failures(ip)
+            token = create_session(AUTH_USER)
+            log("查看器登录成功：user=%s from %s" % (AUTH_USER, ip))
+            return self._json(200, {"user": AUTH_USER},
+                              extra=self._set_session_cookie(token, AUTH_SESSION_HOURS * 3600))
+
+        # ---- 退出（POST 形式，带 CSRF 防护意义；GET /logout 也支持）----
+        if path == "/api/logout":
+            destroy_session(self._session_token())
+            return self._json(200, {"ok": True}, extra=self._clear_session_cookie())
+
+        # ---- 推送（只认 AUDIT_TOKEN，不走登录会话）----
         if path != "/ingest":
             return self._json(404, {"error": "not found"})
-        if not self._authorized():
+        if not self._ingest_authorized():
             bump_rejected()
             log("!推送被拒：令牌不匹配（检查插件配置里的访问令牌）")
             return self._json(401, {"error": "unauthorized"})
@@ -2495,12 +2871,31 @@ def main():
     parser.add_argument("--keep-days", type=int, default=3)
     parser.add_argument("--log-file", default="", help="额外把运维日志写到这个文件")
     parser.add_argument("--quiet", action="store_true", help="不打印每条记录，只报错")
+    parser.add_argument("--hash-password", metavar="PASSWORD", default=None,
+                        help="生成可写入 AUDIT_PASSWORD_HASH 的密码哈希后退出（不启动服务）")
     args = parser.parse_args()
+
+    if args.hash_password is not None:
+        print(hash_password(args.hash_password))
+        return 0
 
     KEEP_DAYS = max(1, args.keep_days)
     _quiet = args.quiet
     if args.log_file:
         _log_fh = open(args.log_file, "a", encoding="utf-8", buffering=1)
+
+    # 查看器必须登录才能访问。没配密码时拒绝启动，而不是悄悄裸奔
+    # （尤其现在要监听 0.0.0.0，未认证的审计数据等于公开）。
+    load_auth_config()
+    if not AUTH_PASSWORD_HASH:
+        sys.stderr.write(
+            "启动失败：未设置查看器登录密码。\n"
+            "  生成哈希：python3 viewer.py --hash-password '你的密码'\n"
+            "  写入 /etc/newapi-audit.env：\n"
+            "    AUDIT_USER=admin\n"
+            "    AUDIT_PASSWORD_HASH=<上面生成的值>\n"
+            "  并在 systemd 里加 EnvironmentFile=/etc/newapi-audit.env\n")
+        return 1
 
     os.makedirs(DATA_DIR, exist_ok=True)
     removed = prune_old_files()
@@ -2541,7 +2936,8 @@ def main():
     log("  查看页面 : http://127.0.0.1:%d/" % args.port)
     log("  保留天数 : %d" % KEEP_DAYS)
     if TOKEN:
-        log("  访问令牌 : 已启用（AUDIT_TOKEN）")
+        log("  推送令牌 : 已启用（AUDIT_TOKEN）")
+    log("  查看器登录 : 已启用（AUDIT_USER=%s，会话 %g 小时）" % (AUTH_USER, AUTH_SESSION_HOURS))
     if removed:
         log("  已清理   : %s" % ", ".join(removed))
     log("收到记录会在这里逐条打印；Ctrl+C 停止。")

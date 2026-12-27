@@ -43,12 +43,46 @@ chown -R "$SERVICE_USER:$SERVICE_USER" "$APP_DIR" "$LOG_DIR"
 chmod 750 "$APP_DIR" "$LOG_DIR"
 chmod 750 "$APP_DIR/data"
 
-# ---- 可选：设置访问令牌 ----
-if [[ -f /etc/newapi-audit.env ]] && grep -q AUDIT_TOKEN /etc/newapi-audit.env; then
-  say "检测到已有的 /etc/newapi-audit.env，保留不动"
-  NEED_TOKEN=0
+# ---- 登录凭据与环境文件 ----
+# viewer 强制登录：没有 AUDIT_PASSWORD_HASH 会拒绝启动。
+# 已有 /etc/newapi-audit.env 时保留用户改过的内容，只补齐缺失项。
+ENV_FILE=/etc/newapi-audit.env
+if [[ -f "$ENV_FILE" ]] && grep -q '^AUDIT_PASSWORD_HASH=' "$ENV_FILE"; then
+  say "检测到已有的 $ENV_FILE（含登录密码哈希），保留不动"
 else
-  NEED_TOKEN=1
+  say "生成查看器登录凭据"
+  [[ -t 0 ]] || die "需要交互式终端来设置登录密码；或手动在 $ENV_FILE 写入 AUDIT_USER / AUDIT_PASSWORD_HASH"
+  read -r -p "  登录用户名 [admin]: " AUDIT_USER_INPUT
+  AUDIT_USER_INPUT=${AUDIT_USER_INPUT:-admin}
+  while true; do
+    read -r -s -p "  登录密码（至少 8 位）: " AUDIT_PASSWORD_INPUT; echo
+    [[ ${#AUDIT_PASSWORD_INPUT} -ge 8 ]] || { echo "  密码太短，重试"; continue; }
+    read -r -s -p "  再输一次: " AUDIT_PASSWORD_AGAIN; echo
+    [[ "$AUDIT_PASSWORD_INPUT" == "$AUDIT_PASSWORD_AGAIN" ]] && break
+    echo "  两次不一致，重试"
+  done
+  HASH=$(python3 "$APP_DIR/viewer.py" --hash-password "$AUDIT_PASSWORD_INPUT")
+  unset AUDIT_PASSWORD_INPUT AUDIT_PASSWORD_AGAIN
+  touch "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  if ! grep -q '^AUDIT_USER=' "$ENV_FILE"; then
+    echo "AUDIT_USER=$AUDIT_USER_INPUT" >> "$ENV_FILE"
+  fi
+  if ! grep -q '^AUDIT_PASSWORD_HASH=' "$ENV_FILE"; then
+    echo "AUDIT_PASSWORD_HASH=$HASH" >> "$ENV_FILE"
+  fi
+  say "已写入 $ENV_FILE（权限 600）"
+fi
+
+# 推送令牌：跨容器/跨网络推送时建议启用；没有就补一个随机值
+if grep -q '^AUDIT_TOKEN=' "$ENV_FILE" 2>/dev/null; then
+  say "已有 AUDIT_TOKEN，保留不动"
+  PUSH_TOKEN=$(grep '^AUDIT_TOKEN=' "$ENV_FILE" | head -1 | cut -d= -f2-)
+else
+  PUSH_TOKEN=$(head -c 24 /dev/urandom | base64 | tr -d '/+=' | tr -d '\n')
+  echo "AUDIT_TOKEN=$PUSH_TOKEN" >> "$ENV_FILE"
+  chmod 600 "$ENV_FILE"
+  say "已生成推送令牌并写入 $ENV_FILE"
 fi
 
 # ---- systemd ----
@@ -140,20 +174,23 @@ fi
 
 cat <<EOF
 
-  本服务已设为 --bind auto：会同时监听回环和本机所有 docker 网桥，
-  启动日志里能看到实际监听地址。
+  本服务监听 0.0.0.0:$PORT（所有网卡）。
+  查看器已强制登录：打开 http://<服务器IP>:$PORT/ 会先跳转到登录页，
+  用刚才设置的用户名/密码登录后才能看到记录。
+  推送接口 /ingest 用下面的推送令牌校验，与登录密码无关。
 EOF
 
-if [[ -n "$DOCKER_GW" ]]; then
-  cat <<EOF
-
-⚠ 跨容器推送 prompt 内容，建议加令牌（可选但推荐）：
-  echo "AUDIT_TOKEN=\$(head -c 24 /dev/urandom | base64 | tr -d '/+=')" | tee /etc/newapi-audit.env
-  chmod 600 /etc/newapi-audit.env
-  mkdir -p /etc/systemd/system/newapi-audit.service.d
-  printf '[Service]\nEnvironmentFile=/etc/newapi-audit.env\n' \
-    > /etc/systemd/system/newapi-audit.service.d/token.conf
-  systemctl daemon-reload && systemctl restart newapi-audit
-  # 然后插件配置里的「访问令牌」填同一个值
-EOF
+echo
+echo "────────────────────────────────────────────"
+echo "把下面两样填进插件实例配置："
+echo "  接收地址 : http://${DOCKER_GW:-<服务器IP>}:$PORT/ingest"
+if [[ -n "$PUSH_TOKEN" ]]; then
+  echo "  访问令牌 : $PUSH_TOKEN"
 fi
+echo
+echo "登录查看器：http://<服务器IP>:$PORT/   （用户名见 $ENV_FILE 的 AUDIT_USER）"
+echo "当前监听地址："
+if command -v ss >/dev/null 2>&1; then
+  ss -lntp 2>/dev/null | grep ":$PORT " | sed 's/^/  /' || true
+fi
+echo "────────────────────────────────────────────"
